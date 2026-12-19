@@ -25,7 +25,20 @@ class TextMessageProcessor:
                 message_type = msg_json.get("type")
 
                 # 记录日志
-                conn.logger.bind(tag=TAG).info(f"收到{message_type}消息：{message}")
+                redact = bool(
+                    getattr(conn, "config", None)
+                    and (conn.config.get("xinchao") or {}).get("enabled", False)
+                )
+                if redact and isinstance(msg_json.get("text"), str):
+                    safe_meta = {
+                        "type": message_type,
+                        "state": msg_json.get("state"),
+                        "mode": msg_json.get("mode"),
+                        "text_len": len(msg_json["text"]),
+                    }
+                    conn.logger.bind(tag=TAG).info(f"收到{message_type}消息元数据：{safe_meta}")
+                else:
+                    conn.logger.bind(tag=TAG).info(f"收到{message_type}消息：{message}")
 
                 # 获取并执行处理器
                 handler = self.registry.get_handler(message_type)

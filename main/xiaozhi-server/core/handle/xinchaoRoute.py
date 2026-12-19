@@ -1,0 +1,603 @@
+import asyncio
+import json
+import math
+import os
+import re
+import struct
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Optional
+
+import httpx
+
+from config.logger import setup_logging
+from core.handle.sendAudioHandle import sendAudioMessage, send_tts_message
+from core.providers.tts.dto.dto import SentenceType
+from core.providers.tts.eleven_v4 import ElevenLabsTTSError
+from core.utils import opus_encoder_utils, pcm_encoder_utils
+from core.utils.util import audio_to_conn_data, remove_punctuation_and_length
+
+if TYPE_CHECKING:
+    from core.connection import ConnectionHandler
+
+TAG = __name__
+logger = setup_logging()
+
+DEFAULT_BRIDGE_URL = "http://127.0.0.1:18120/v1/turns"
+DEFAULT_BRIDGE_TIMEOUT_S = 25.0
+DEFAULT_IDLE_RESET_S = 120.0
+MAX_BRIDGE_TEXT_UTF16 = 600
+
+_DEFAULT_WAKE_PREFIX_RE = re.compile(
+    r"^\s*你\s*好[\s，,、。！!：:]*顾\s*岚(?:[\s，,、。！？!?:：~～…—\-]*)",
+    re.UNICODE,
+)
+_LEADING_TRIM_PUNCT_RE = re.compile(r"^[\s，,、。！？!?:：~～…—\-]+")
+
+_EMOTION_BY_KIND = {
+    "thinking": "thinking",
+    "chat": "happy",
+    "device": "happy",
+    "scene": "happy",
+    "memory_saved": "happy",
+    "memory_updated": "happy",
+    "clarify": "confused",
+    "unavailable": "sad",
+}
+
+_VALID_KINDS = frozenset(_EMOTION_BY_KIND.keys()) | {"thinking"}
+
+
+@dataclass
+class XinchaoSessionState:
+    """Per-connection wake-session and active-turn cancellation state."""
+
+    session_id: Optional[str] = None
+    last_activity_monotonic: float = 0.0
+    active_turn_id: Optional[str] = None
+    active_task: Optional[asyncio.Task] = None
+    cancel_event: Optional[threading.Event] = None
+    active_http_client: Optional[httpx.AsyncClient] = None
+
+
+def get_xinchao_config(config: Optional[dict]) -> dict:
+    if not isinstance(config, dict):
+        return {}
+    cfg = config.get("xinchao")
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def is_xinchao_enabled(config: Optional[dict]) -> bool:
+    cfg = get_xinchao_config(config)
+    return bool(cfg.get("enabled", False))
+
+
+def _get_state(conn: "ConnectionHandler") -> XinchaoSessionState:
+    state = getattr(conn, "_xinchao_state", None)
+    if state is None:
+        state = XinchaoSessionState()
+        conn._xinchao_state = state
+    return state
+
+
+def reset_xinchao_session(conn: "ConnectionHandler", reason: str = "reset") -> str:
+    """Allocate a fresh UUID v4 wake session_id on wakeup, idle timeout, or disconnect."""
+    state = _get_state(conn)
+    state.session_id = str(uuid.uuid4())
+    state.last_activity_monotonic = time.monotonic()
+    conn.logger.bind(tag=TAG).info(
+        f"Xinchao session rotated reason={reason} xinchao_session={state.session_id[:8]}"
+    )
+    return state.session_id
+
+
+def get_or_rotate_session_id(conn: "ConnectionHandler", *, force_new: bool = False) -> str:
+    state = _get_state(conn)
+    cfg = get_xinchao_config(getattr(conn, "config", None))
+    idle_reset_s = float(cfg.get("idle_reset_seconds", DEFAULT_IDLE_RESET_S) or DEFAULT_IDLE_RESET_S)
+    now = time.monotonic()
+    expired = (
+        state.session_id is not None
+        and state.last_activity_monotonic > 0
+        and (now - state.last_activity_monotonic) >= idle_reset_s
+    )
+    if force_new or state.session_id is None:
+        return reset_xinchao_session(conn, reason="wakeup" if force_new else "initial")
+    if expired:
+        return reset_xinchao_session(conn, reason="idle_timeout")
+    state.last_activity_monotonic = now
+    return state.session_id
+
+
+def extract_user_text(raw_text: Any) -> str:
+    """Extract spoken utterance text from string or JSON-wrapped ASR result."""
+    if raw_text is None:
+        return ""
+    if isinstance(raw_text, dict):
+        return str(raw_text.get("content") or "").strip()
+    text = str(raw_text).strip()
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return str(parsed.get("content") or "").strip()
+        except (ValueError, TypeError):
+            pass
+    return text
+
+
+def strip_leading_wake_word(text: str, wake_words: Optional[list[str]] = None) -> tuple[bool, str]:
+    """Strip a leading wake word once and return (had_wake_prefix, remaining_text)."""
+    if not text:
+        return False, ""
+    cleaned = str(text).strip()
+    if not cleaned:
+        return False, ""
+
+    m = _DEFAULT_WAKE_PREFIX_RE.match(cleaned)
+    if m:
+        rest = _LEADING_TRIM_PUNCT_RE.sub("", cleaned[m.end():]).strip()
+        rest_len, _ = remove_punctuation_and_length(rest)
+        return True, rest if rest_len > 0 else ""
+
+    for word in wake_words or ("你好顾岚",):
+        w = str(word or "").strip()
+        if not w:
+            continue
+        if cleaned == w:
+            return True, ""
+        if cleaned.startswith(w):
+            rest = _LEADING_TRIM_PUNCT_RE.sub("", cleaned[len(w):]).strip()
+            rest_len, _ = remove_punctuation_and_length(rest)
+            return True, rest if rest_len > 0 else ""
+        _, no_punct_text = remove_punctuation_and_length(cleaned)
+        _, no_punct_word = remove_punctuation_and_length(w)
+        if no_punct_word and no_punct_text == no_punct_word:
+            return True, ""
+
+    return False, cleaned
+
+
+def _truncate_utf16(text: str, max_units: int = MAX_BRIDGE_TEXT_UTF16) -> str:
+    """Truncate cleanly to at most max_units UTF-16 code units without splitting surrogates."""
+    encoded = text.encode("utf-16-le")
+    if len(encoded) // 2 <= max_units:
+        return text
+    cut = encoded[: max_units * 2]
+    # Avoid trailing unpaired high surrogate (0xD800..0xDBFF)
+    if len(cut) >= 2:
+        last_unit = int.from_bytes(cut[-2:], "little")
+        if 0xD800 <= last_unit <= 0xDBFF:
+            cut = cut[:-2]
+    return cut.decode("utf-16-le", errors="ignore").strip()
+
+
+def _generate_ready_chime_frames(conn: "ConnectionHandler") -> list[bytes]:
+    """Generate a brief two-tone ready chime encoded for the connection's audio format."""
+    sample_rate = int(getattr(conn, "sample_rate", 24000) or 24000)
+    is_opus = getattr(conn, "audio_format", "opus") != "pcm"
+    # Two soft tones (587 Hz -> 880 Hz), ~180 ms total
+    pcm_samples = bytearray()
+    segments = ((587.33, 0.08), (0.0, 0.02), (880.0, 0.08))
+    for freq, dur in segments:
+        count = int(sample_rate * dur)
+        for i in range(count):
+            if freq <= 0.0:
+                val = 0
+            else:
+                fade_in = min(1.0, i / max(1, int(sample_rate * 0.01)))
+                fade_out = min(1.0, (count - i) / max(1, int(sample_rate * 0.015)))
+                env = min(fade_in, fade_out)
+                val = int(round(3600.0 * env * math.sin(2.0 * math.pi * freq * (i / sample_rate))))
+            pcm_samples.extend(struct.pack("<h", val))
+
+    frames: list[bytes] = []
+    if is_opus:
+        encoder = opus_encoder_utils.OpusEncoderUtils(sample_rate=sample_rate, channels=1, frame_size_ms=60)
+    else:
+        encoder = pcm_encoder_utils.PcmFrameEncoder(sample_rate=sample_rate, channels=1, frame_size_ms=60)
+    try:
+        encoder.encode_pcm_to_opus_stream(bytes(pcm_samples), end_of_stream=True, callback=frames.append)
+    finally:
+        encoder.close()
+    return frames
+
+
+async def _send_llm_state(
+    conn: "ConnectionHandler",
+    *,
+    emotion: str,
+    kind: Optional[str] = None,
+    text: str = "",
+) -> None:
+    payload: dict[str, Any] = {
+        "type": "llm",
+        "emotion": emotion,
+        "text": text,
+        "session_id": conn.session_id,
+    }
+    if kind:
+        payload["kind"] = kind
+    try:
+        await conn.websocket.send(json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+async def _send_stt_only(conn: "ConnectionHandler", text: str) -> None:
+    try:
+        await conn.websocket.send(
+            json.dumps(
+                {"type": "stt", "text": text, "session_id": conn.session_id},
+                ensure_ascii=False,
+            )
+        )
+    except Exception:
+        pass
+
+
+async def cancel_xinchao_turn(conn: "ConnectionHandler") -> None:
+    """Abort any active Xinchao bridge call and ElevenLabs v4 stream immediately."""
+    state = _get_state(conn)
+    state.active_turn_id = None
+    if state.cancel_event is not None:
+        state.cancel_event.set()
+    if state.active_task is not None and not state.active_task.done():
+        current = asyncio.current_task()
+        if state.active_task is not current:
+            state.active_task.cancel()
+    client = state.active_http_client
+    state.active_http_client = None
+    if client is not None:
+        asyncio.create_task(client.aclose())
+    tts = getattr(conn, "tts", None)
+    if tts is not None and hasattr(tts, "cancel_active_turn"):
+        tts.cancel_active_turn()
+
+
+async def _wait_for_tts_ready(conn: "ConnectionHandler", timeout_s: float = 3.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        tts = getattr(conn, "tts", None)
+        if tts is not None and getattr(tts, "conn", None) is not None:
+            return tts
+        await asyncio.sleep(0.05)
+    tts = getattr(conn, "tts", None)
+    if tts is not None and getattr(tts, "conn", None) is not None:
+        return tts
+    return None
+
+
+async def play_ready_cue(conn: "ConnectionHandler", wake_text: str = "你好顾岚") -> None:
+    """Play a brief ready cue without contacting Xinchao/LLM when only the wake word was heard."""
+    await cancel_xinchao_turn(conn)
+    conn.clear_queues()
+    if isinstance(getattr(conn, "audio_flow_control", None), dict):
+        conn.audio_flow_control["sentence_id"] = None
+    conn.client_abort = False
+    turn_id = str(uuid.uuid4())
+    conn.sentence_id = turn_id
+
+    cfg = get_xinchao_config(conn.config)
+    audio_path = str(cfg.get("ready_reply_audio") or "").strip()
+    packets: list[bytes] = []
+    if audio_path and os.path.isfile(audio_path):
+        try:
+            packets = await audio_to_conn_data(conn, audio_path)
+        except Exception:
+            packets = []
+    if not packets:
+        packets = _generate_ready_chime_frames(conn)
+
+    tts = await _wait_for_tts_ready(conn)
+    if tts is None:
+        await send_tts_message(conn, "start", sentence_id=turn_id)
+        conn.client_is_speaking = True
+        await send_tts_message(conn, "stop", sentence_id=turn_id)
+        return
+
+    await _send_stt_only(conn, wake_text)
+    await _send_llm_state(conn, emotion="happy", kind="chat")
+    conn.client_is_speaking = True
+    await send_tts_message(conn, "start", sentence_id=turn_id)
+    tts.tts_audio_queue.put((SentenceType.FIRST, [], "", turn_id))
+    for pkt in packets:
+        tts.tts_audio_queue.put((SentenceType.MIDDLE, pkt, None, turn_id))
+    tts.tts_audio_queue.put((SentenceType.LAST, [], None, turn_id))
+
+
+async def handle_wake_detect(conn: "ConnectionHandler", raw_text: str) -> bool:
+    """Handle `listen/detect` wake notifications under the Xinchao route."""
+    if not is_xinchao_enabled(getattr(conn, "config", None)):
+        return False
+
+    cfg = get_xinchao_config(conn.config)
+    wake_words = cfg.get("wake_words") or conn.config.get("wakeup_words") or ["你好顾岚"]
+    text = extract_user_text(raw_text)
+    has_wake, remainder = strip_leading_wake_word(text, wake_words)
+
+    if has_wake:
+        reset_xinchao_session(conn, reason="wake_detect")
+        if not remainder:
+            await play_ready_cue(conn, wake_text=text or "你好顾岚")
+            return True
+        await route_xinchao_utterance(conn, remainder, force_new_session=False)
+        return True
+
+    # Non-wake detect text goes through the same sanitized Xinchao route.
+    await route_xinchao_utterance(conn, text, force_new_session=False)
+    return True
+
+
+async def _call_bridge(
+    conn: "ConnectionHandler",
+    state: XinchaoSessionState,
+    *,
+    wakeup_session_id: str,
+    turn_id: str,
+    text: str,
+) -> tuple[str, str, Optional[str]]:
+    """Call StackChan Node bridge `/v1/turns`. Returns (kind, reply_text, error_category)."""
+    cfg = get_xinchao_config(conn.config)
+    bridge_url = str(
+        cfg.get("bridge_url") or os.environ.get("STACKCHAN_BRIDGE_URL") or DEFAULT_BRIDGE_URL
+    ).strip()
+    raw_token = str(cfg.get("bridge_token") or "").strip()
+    if raw_token.startswith("${") and raw_token.endswith("}") and len(raw_token) > 3:
+        bridge_token = str(os.environ.get(raw_token[2:-1], "") or "").strip()
+    else:
+        bridge_token = raw_token or str(os.environ.get("STACKCHAN_BRIDGE_TOKEN") or "").strip()
+    timeout_s = float(cfg.get("timeout_seconds", DEFAULT_BRIDGE_TIMEOUT_S) or DEFAULT_BRIDGE_TIMEOUT_S)
+    unavailable_text = str(
+        cfg.get("unavailable_text") or "我现在连不上记忆服务，等会儿再试好吗。"
+    ).strip()
+
+    if not bridge_token:
+        conn.logger.bind(tag=TAG).error("Xinchao bridge token is not configured")
+        return "unavailable", unavailable_text, "config"
+
+    headers = {
+        "Authorization": f"Bearer {bridge_token}",
+        "Content-Type": "application/json",
+    }
+    body = {
+        "session_id": wakeup_session_id,
+        "turn_id": turn_id,
+        "text": _truncate_utf16(text),
+    }
+
+    t0 = time.monotonic()
+    client_factory = cfg.get("http_client_factory")
+    if callable(client_factory):
+        client = client_factory()
+    else:
+        client = httpx.AsyncClient(timeout=timeout_s)
+    state.active_http_client = client
+    try:
+        resp = await client.post(bridge_url, headers=headers, json=body)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        conn.logger.bind(tag=TAG).info(
+            f"Xinchao bridge status={resp.status_code} elapsed_ms={elapsed_ms} turn_id={turn_id[:8]}"
+        )
+        if resp.status_code != 200:
+            return "unavailable", unavailable_text, f"http_{resp.status_code}"
+        data = resp.json()
+        kind = str(data.get("kind") or "chat").strip()
+        if kind not in _VALID_KINDS or kind == "thinking":
+            kind = "chat"
+        reply_text = str(data.get("text") or "").strip() or unavailable_text
+        return kind, reply_text, None
+    except asyncio.CancelledError:
+        raise
+    except httpx.TimeoutException:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        conn.logger.bind(tag=TAG).warning(
+            f"Xinchao bridge timeout elapsed_ms={elapsed_ms} turn_id={turn_id[:8]}"
+        )
+        return "unavailable", unavailable_text, "timeout"
+    except httpx.HTTPError as exc:
+        conn.logger.bind(tag=TAG).error(
+            f"Xinchao bridge network error={type(exc).__name__} turn_id={turn_id[:8]}"
+        )
+        return "unavailable", unavailable_text, "network"
+    except ValueError:
+        conn.logger.bind(tag=TAG).error(f"Xinchao bridge returned invalid JSON turn_id={turn_id[:8]}")
+        return "unavailable", unavailable_text, "invalid_json"
+    finally:
+        if state.active_http_client is client:
+            state.active_http_client = None
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+
+async def _run_turn(
+    conn: "ConnectionHandler",
+    *,
+    wakeup_session_id: str,
+    turn_id: str,
+    user_text: str,
+) -> None:
+    state = _get_state(conn)
+    cancel_event = threading.Event()
+    state.cancel_event = cancel_event
+    state.active_turn_id = turn_id
+
+    try:
+        await _send_stt_only(conn, user_text)
+        await _send_llm_state(conn, emotion="thinking", kind="thinking")
+
+        kind, reply_text, _ = await _call_bridge(
+            conn,
+            state,
+            wakeup_session_id=wakeup_session_id,
+            turn_id=turn_id,
+            text=user_text,
+        )
+
+        if conn.client_abort or conn.sentence_id != turn_id or conn.stop_event.is_set() or cancel_event.is_set():
+            return
+
+        tts = await _wait_for_tts_ready(conn)
+        if tts is None:
+            await _send_llm_state(conn, emotion="sad", kind="unavailable")
+            await send_tts_message(conn, "start", sentence_id=turn_id)
+            conn.client_is_speaking = True
+            await send_tts_message(conn, "stop", sentence_id=turn_id)
+            return
+
+        emotion = _EMOTION_BY_KIND.get(kind, "happy")
+        loop = asyncio.get_running_loop()
+        first_started = False
+
+        def on_first_frame() -> None:
+            nonlocal first_started
+            if first_started or cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
+                return
+            first_started = True
+
+            async def _begin_speaking() -> None:
+                if conn.client_abort or conn.sentence_id != turn_id:
+                    return
+                await _send_llm_state(conn, emotion=emotion, kind=kind)
+                conn.client_is_speaking = True
+                await send_tts_message(conn, "start", sentence_id=turn_id)
+
+            asyncio.run_coroutine_threadsafe(_begin_speaking(), loop).result(timeout=5.0)
+            tts.tts_audio_queue.put((SentenceType.FIRST, [], reply_text, turn_id))
+
+        def on_frame(encoded_bytes: bytes) -> None:
+            if cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
+                return
+            tts.tts_audio_queue.put((SentenceType.MIDDLE, encoded_bytes, None, turn_id))
+
+        try:
+            if hasattr(tts, "stream_pcm_to_frames"):
+                await asyncio.to_thread(
+                    tts.stream_pcm_to_frames,
+                    reply_text,
+                    on_frame,
+                    turn_id,
+                    on_first_frame,
+                    cancel_event,
+                    getattr(conn, "sample_rate", 24000),
+                    getattr(conn, "audio_format", "opus") != "pcm",
+                )
+            else:
+                frames = await asyncio.to_thread(tts.to_tts, reply_text)
+                if not frames:
+                    raise ElevenLabsTTSError("empty_audio", None, "Fallback TTS returned empty audio")
+                on_first_frame()
+                for pkt in frames:
+                    on_frame(pkt)
+        except ElevenLabsTTSError as err:
+            conn.logger.bind(tag=TAG).error(
+                f"Xinchao TTS failed category={err.category} status={err.status_code} turn_id={turn_id[:8]}"
+            )
+            if conn.client_abort or conn.sentence_id != turn_id or cancel_event.is_set():
+                return
+            if not first_started:
+                await _send_llm_state(conn, emotion="sad", kind="unavailable")
+                await send_tts_message(conn, "start", sentence_id=turn_id)
+                conn.client_is_speaking = True
+                await send_tts_message(conn, "stop", sentence_id=turn_id)
+            else:
+                tts.tts_audio_queue.put((SentenceType.LAST, [], None, turn_id))
+            return
+
+        if conn.client_abort or conn.sentence_id != turn_id or cancel_event.is_set():
+            return
+
+        if first_started:
+            tts.tts_audio_queue.put((SentenceType.LAST, [], None, turn_id))
+        else:
+            await _send_llm_state(conn, emotion="sad", kind="unavailable")
+            await send_tts_message(conn, "start", sentence_id=turn_id)
+            conn.client_is_speaking = True
+            await send_tts_message(conn, "stop", sentence_id=turn_id)
+
+    except asyncio.CancelledError:
+        cancel_event.set()
+        raise
+    finally:
+        if state.active_turn_id == turn_id:
+            state.active_turn_id = None
+            state.cancel_event = None
+        if state.active_task is asyncio.current_task():
+            state.active_task = None
+
+
+async def route_xinchao_utterance(
+    conn: "ConnectionHandler",
+    raw_text: Any,
+    *,
+    force_new_session: bool = False,
+) -> bool:
+    """Route a real final user utterance through Xinchao -> ElevenLabs v4.
+
+    Returns True when the Xinchao route handled (or suppressed) the input,
+    False only when Xinchao mode is disabled.
+    """
+    if not is_xinchao_enabled(getattr(conn, "config", None)):
+        return False
+
+    # Ignore internal idle-farewell prompts if triggered while closing.
+    if getattr(conn, "close_after_chat", False):
+        await conn.close()
+        return True
+
+    text = extract_user_text(raw_text)
+    text_len, no_punct = remove_punctuation_and_length(text)
+    if text_len <= 0:
+        return True
+
+    # Exit command closes connection cleanly without triggering memory writes or LLM calls.
+    for cmd in getattr(conn, "cmd_exit", ()) or ():
+        if no_punct == cmd:
+            reset_xinchao_session(conn, reason="exit_command")
+            await cancel_xinchao_turn(conn)
+            await _send_stt_only(conn, cmd)
+            await conn.close()
+            return True
+
+    cfg = get_xinchao_config(conn.config)
+    wake_words = cfg.get("wake_words") or conn.config.get("wakeup_words") or ["你好顾岚"]
+    has_wake, stripped = strip_leading_wake_word(text, wake_words)
+
+    if has_wake:
+        wakeup_session_id = reset_xinchao_session(conn, reason="asr_wakeup")
+        if not stripped:
+            await play_ready_cue(conn, wake_text=text)
+            return True
+        user_text = stripped
+    else:
+        wakeup_session_id = get_or_rotate_session_id(conn, force_new=force_new_session)
+        user_text = text
+
+    await cancel_xinchao_turn(conn)
+    conn.clear_queues()
+    if isinstance(getattr(conn, "audio_flow_control", None), dict):
+        conn.audio_flow_control["sentence_id"] = None
+    conn.client_abort = False
+
+    turn_id = str(uuid.uuid4())
+    conn.sentence_id = turn_id
+
+    conn.logger.bind(tag=TAG).info(
+        f"Xinchao turn start xinchao_session={wakeup_session_id[:8]} turn_id={turn_id[:8]} text_len={len(user_text)}"
+    )
+
+    state = _get_state(conn)
+    task = asyncio.create_task(
+        _run_turn(
+            conn,
+            wakeup_session_id=wakeup_session_id,
+            turn_id=turn_id,
+            user_text=user_text,
+        )
+    )
+    state.active_task = task
+    return True

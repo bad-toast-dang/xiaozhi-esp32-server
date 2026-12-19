@@ -35,6 +35,7 @@ from core.utils.dialogue import Message, Dialogue
 from core.providers.asr.dto.dto import InterfaceType
 from core.handle.textHandle import handleTextMessage
 from core.handle.sendAudioHandle import send_tts_message
+from core.handle.xinchaoRoute import cancel_xinchao_turn, is_xinchao_enabled
 from core.providers.tools.unified_tool_handler import UnifiedToolHandler
 from plugins_func.loadplugins import auto_import_modules
 from plugins_func.register import Action, ActionResponse, all_function_registry, module_func_map
@@ -135,8 +136,9 @@ class ConnectionHandler:
         self.report_queue = queue.Queue()
         self.report_thread = None
         # 未来可以通过修改此处，调节asr的上报和tts的上报，目前默认都开启
-        self.report_asr_enable = self.read_config_from_api
-        self.report_tts_enable = self.read_config_from_api
+        xinchao_on = is_xinchao_enabled(self.config)
+        self.report_asr_enable = False if xinchao_on else self.read_config_from_api
+        self.report_tts_enable = False if xinchao_on else self.read_config_from_api
 
         # 依赖的组件
         self.vad = None
@@ -228,8 +230,16 @@ class ConnectionHandler:
                 self.client_ip = real_ip.split(",")[0].strip()
             else:
                 self.client_ip = ws.remote_address[0]
+            safe_headers = {
+                k: (
+                    "***"
+                    if k.lower() in {"authorization", "cookie", "x-stackchan-token", "xi-api-key"}
+                    else v
+                )
+                for k, v in self.headers.items()
+            }
             self.logger.bind(tag=TAG).info(
-                f"{self.client_ip} conn - Headers: {self.headers}"
+                f"{self.client_ip} conn - Headers: {safe_headers}"
             )
 
             self.device_id = self.headers.get("device-id", None)
@@ -732,7 +742,8 @@ class ConnectionHandler:
             self.logger = create_connection_logger(self.selected_module_str)
 
             """初始化组件"""
-            if self.config.get("prompt") is not None:
+            xinchao_on = is_xinchao_enabled(self.config)
+            if not xinchao_on and self.config.get("prompt") is not None:
                 user_prompt = self.config["prompt"]
                 # 使用快速提示词进行初始化
                 prompt = self.prompt_manager.get_quick_prompt(user_prompt)
@@ -766,16 +777,17 @@ class ConnectionHandler:
                 )
                 self._mark_asr_ready()
 
-            """加载记忆"""
-            self._initialize_memory()
-            """加载意图识别"""
-            self._initialize_intent()
-            """初始化上报线程"""
-            self._init_report_threads()
-            """更新系统提示词"""
-            self._init_prompt_enhancement()
-            """注入工具调用few-shot示例（仅function_call模式）"""
-            self._inject_tool_call_fewshot()
+            if not xinchao_on:
+                """加载记忆"""
+                self._initialize_memory()
+                """加载意图识别"""
+                self._initialize_intent()
+                """初始化上报线程"""
+                self._init_report_threads()
+                """更新系统提示词"""
+                self._init_prompt_enhancement()
+                """注入工具调用few-shot示例（仅function_call模式）"""
+                self._inject_tool_call_fewshot()
 
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"实例化组件失败: {e}")
@@ -1200,6 +1212,10 @@ class ConnectionHandler:
         return self.client_abort or current_sentence_id != self.sentence_id
 
     def chat(self, query, depth=0, speaker=None, current_sentence_id=None):
+        if is_xinchao_enabled(getattr(self, "config", None)):
+            self.logger.bind(tag=TAG).warning("Direct chat() bypassed while xinchao route is enabled")
+            return None
+
         # speaker: 本轮声纹身份快照，随工具调用下传；只有顶层调用（depth=0）
         # 是轮次所有者（生成并登记 sentence_id），递归任务必须沿用传入的原始轮次
         if current_sentence_id is None:
@@ -1787,11 +1803,17 @@ class ConnectionHandler:
 
     def clearSpeakStatus(self):
         self.client_is_speaking = False
+        if isinstance(getattr(self, "audio_flow_control", None), dict):
+            self.audio_flow_control["sentence_id"] = None
         self.logger.bind(tag=TAG).debug(f"清除服务端讲话状态")
 
     async def close(self, ws=None):
         """资源清理方法"""
         try:
+            try:
+                await cancel_xinchao_turn(self)
+            except Exception:
+                pass
             # 清理 VAD 连接资源
             if (
                     hasattr(self, "vad")

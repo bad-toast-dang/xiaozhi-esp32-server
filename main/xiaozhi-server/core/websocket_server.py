@@ -44,15 +44,16 @@ class WebSocketServer:
         self.config = config
         self.logger = setup_logging(config)
         self.config_lock = asyncio.Lock()
+        xinchao_enabled = bool((self.config.get("xinchao") or {}).get("enabled", False))
         modules = initialize_modules(
             self.logger,
             self.config,
             "VAD" in self.config["selected_module"],
             "ASR" in self.config["selected_module"],
-            "LLM" in self.config["selected_module"],
+            (not xinchao_enabled) and ("LLM" in self.config["selected_module"]),
             False,
-            "Memory" in self.config["selected_module"],
-            "Intent" in self.config["selected_module"],
+            (not xinchao_enabled) and ("Memory" in self.config["selected_module"]),
+            (not xinchao_enabled) and ("Intent" in self.config["selected_module"]),
         )
         self._vad = modules["vad"] if "vad" in modules else None
         self._asr = modules["asr"] if "asr" in modules else None
@@ -179,15 +180,16 @@ class WebSocketServer:
                 # 更新配置
                 self.config = new_config
                 # 重新初始化组件
+                xinchao_enabled = bool((new_config.get("xinchao") or {}).get("enabled", False))
                 modules = initialize_modules(
                     self.logger,
                     new_config,
                     update_vad,
                     update_asr,
-                    "LLM" in new_config["selected_module"],
+                    (not xinchao_enabled) and ("LLM" in new_config["selected_module"]),
                     False,
-                    "Memory" in new_config["selected_module"],
-                    "Intent" in new_config["selected_module"],
+                    (not xinchao_enabled) and ("Memory" in new_config["selected_module"]),
+                    (not xinchao_enabled) and ("Intent" in new_config["selected_module"]),
                 )
 
                 # 更新组件实例

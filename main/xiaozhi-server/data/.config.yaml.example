@@ -1,0 +1,56 @@
+# Secret-free example configuration for self-hosted StackChan x Xinchao x ElevenLabs v4.
+# Copy to data/.config.yaml (never commit real secrets).
+
+server:
+  ip: 0.0.0.0
+  port: 8000
+  http_port: 8003
+  websocket: ws://<LAN_OR_PUBLIC_HOST>:8000/xiaozhi/v1/
+  auth:
+    enabled: false
+
+log:
+  log_level: INFO
+  log_dir: tmp
+  log_file: server.log
+
+delete_audio: true
+close_connection_no_voice_time: 120
+tts_timeout: 15
+enable_wakeup_words_response_cache: false
+enable_greeting: true
+
+wakeup_words:
+  - "你好顾岚"
+
+selected_module:
+  VAD: SileroVAD
+  ASR: FunASR
+  LLM: ChatGLMLLM
+  TTS: ElevenV4TTS
+  Memory: nomem
+  Intent: nointent
+
+TTS:
+  ElevenV4TTS:
+    type: eleven_v4
+    api_key: ${ELEVENLABS_API_KEY}
+    voice_id: ${ELEVENLABS_VOICE_ID}
+    model_id: eleven_v4
+    language_code: zh
+    output_format: pcm_24000
+    base_url: https://api.elevenlabs.io
+    voice_settings:
+      stability: 0.5
+      similarity_boost: 0.75
+
+xinchao:
+  enabled: true
+  bridge_url: http://127.0.0.1:18120/v1/turns
+  bridge_token: ${STACKCHAN_BRIDGE_TOKEN}
+  timeout_seconds: 25.0
+  idle_reset_seconds: 120
+  wake_words:
+    - "你好顾岚"
+  ready_reply_text: "我在呢，你说。"
+  unavailable_text: "我现在连不上记忆服务，等会儿再试好吗。"

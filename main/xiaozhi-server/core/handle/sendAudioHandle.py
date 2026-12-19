@@ -22,8 +22,12 @@ async def sendAudioMessage(conn: "ConnectionHandler", sentenceType, audios, text
     if conn.client_abort or sentence_id != conn.sentence_id:
         return
 
+    redact = bool(getattr(conn, "config", None) and (conn.config.get("xinchao") or {}).get("enabled", False))
     if conn.tts.tts_audio_first_sentence:
-        conn.logger.bind(tag=TAG).info(f"发送第一段语音: {text}")
+        if redact:
+            conn.logger.bind(tag=TAG).info(f"发送第一段语音: text_len={len(text) if text else 0}")
+        else:
+            conn.logger.bind(tag=TAG).info(f"发送第一段语音: {text}")
         conn.tts.tts_audio_first_sentence = False
 
     if sentenceType == SentenceType.FIRST:
@@ -48,7 +52,10 @@ async def sendAudioMessage(conn: "ConnectionHandler", sentenceType, audios, text
         return
     # 发送句子开始消息
     if sentenceType is not SentenceType.MIDDLE:
-        conn.logger.bind(tag=TAG).info(f"发送音频消息: {sentenceType}, {text}")
+        if redact:
+            conn.logger.bind(tag=TAG).info(f"发送音频消息: {sentenceType}, text_len={len(text) if text else 0}")
+        else:
+            conn.logger.bind(tag=TAG).info(f"发送音频消息: {sentenceType}, {text}")
 
     # 发送结束消息（如果是最后一个文本）
     # 通话需要维持speaking状态

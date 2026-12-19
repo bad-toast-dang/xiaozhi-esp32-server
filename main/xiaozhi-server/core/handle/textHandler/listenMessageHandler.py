@@ -10,6 +10,7 @@ from core.utils.dialogue import Message
 from core.providers.asr.dto.dto import InterfaceType
 from core.handle.receiveAudioHandle import startToChat
 from core.handle.reportHandle import enqueue_asr_report
+from core.handle.xinchaoRoute import handle_wake_detect, is_xinchao_enabled
 from core.handle.sendAudioHandle import send_stt_message, send_tts_message
 from core.handle.textMessageHandler import TextMessageHandler
 from core.handle.textMessageType import TextMessageType
@@ -62,6 +63,9 @@ class ListenTextMessageHandler(TextMessageHandler):
             if "text" in msg_json:
                 conn.last_activity_time = time.time() * 1000
                 original_text = msg_json["text"]  # 保留原始文本
+                if is_xinchao_enabled(getattr(conn, "config", None)):
+                    await handle_wake_detect(conn, original_text)
+                    return
                 filtered_len, filtered_text = remove_punctuation_and_length(
                     original_text
                 )

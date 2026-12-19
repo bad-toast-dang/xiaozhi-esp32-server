@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 from core.utils.util import audio_to_conn_data
 from core.handle.abortHandle import handleAbortMessage
 from core.handle.intentHandler import handle_user_intent
+from core.handle.xinchaoRoute import is_xinchao_enabled, route_xinchao_utterance
 from core.utils.output_counter import check_device_output_limit
 from core.handle.sendAudioHandle import send_stt_message, SentenceType
 
@@ -92,6 +93,10 @@ async def startToChat(conn: "ConnectionHandler", text, speaker=None):
         # 轮前 barge-in：sentence_id 尚未换轮，残留判定会误判为上一轮残留而吞掉
         await handleAbortMessage(conn, from_device=False)
 
+    if is_xinchao_enabled(getattr(conn, "config", None)):
+        await route_xinchao_utterance(conn, text)
+        return
+
     # 首先进行意图分析，使用实际文本内容
     intent_handled = await handle_user_intent(conn, actual_text, speaker=speaker)
 
@@ -129,6 +134,10 @@ async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):
         ):
             conn.close_after_chat = True
             conn.client_abort = False
+            if is_xinchao_enabled(getattr(conn, "config", None)):
+                conn.logger.bind(tag=TAG).info("Xinchao mode idle timeout, closing connection cleanly")
+                await conn.close()
+                return
             end_prompt = conn.config.get("end_prompt", {})
             if end_prompt and end_prompt.get("enable", True) is False:
                 conn.logger.bind(tag=TAG).info("结束对话，无需发送结束提示语")

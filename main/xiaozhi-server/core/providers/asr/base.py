@@ -144,6 +144,10 @@ class ASRProviderBase(ABC):
             elif voiceprint_result is not None:
                 speaker_name = voiceprint_result.name or ""
 
+            redact = bool(
+                getattr(conn, "config", None)
+                and (conn.config.get("xinchao") or {}).get("enabled", False)
+            )
             # 判断 ASR 结果类型
             if isinstance(raw_text, dict):
                 # FunASR 返回的 dict 格式
@@ -156,8 +160,11 @@ class ASRProviderBase(ABC):
                 if raw_text.get("emotion"):
                     logger.bind(tag=TAG).info(f"识别情绪: {raw_text['emotion']}")
                 if raw_text.get("content"):
-                    logger.bind(tag=TAG).info(f"识别文本: {raw_text['content']}")
-                if speaker_name:
+                    if redact:
+                        logger.bind(tag=TAG).info(f"识别文本长度: {len(raw_text['content'])}")
+                    else:
+                        logger.bind(tag=TAG).info(f"识别文本: {raw_text['content']}")
+                if speaker_name and not redact:
                     logger.bind(tag=TAG).info(f"识别说话人: {speaker_name}")
 
                 # 转换为 JSON 字符串用于下游
@@ -166,8 +173,11 @@ class ASRProviderBase(ABC):
             else:
                 # 其他 ASR 返回的纯文本
                 if raw_text:
-                    logger.bind(tag=TAG).info(f"识别文本: {raw_text}")
-                if speaker_name:
+                    if redact:
+                        logger.bind(tag=TAG).info(f"识别文本长度: {len(raw_text)}")
+                    else:
+                        logger.bind(tag=TAG).info(f"识别文本: {raw_text}")
+                if speaker_name and not redact:
                     logger.bind(tag=TAG).info(f"识别说话人: {speaker_name}")
 
                 # 构建包含说话人信息的JSON字符串
@@ -189,8 +199,9 @@ class ASRProviderBase(ABC):
                     if isinstance(voiceprint_result, SpeakerIdentification)
                     else None
                 )
-                audio_snapshot = asr_audio_task.copy()
-                enqueue_asr_report(conn, enhanced_text, audio_snapshot)
+                if not redact:
+                    audio_snapshot = asr_audio_task.copy()
+                    enqueue_asr_report(conn, enhanced_text, audio_snapshot)
                 # 使用自定义模块进行上报
                 await startToChat(conn, enhanced_text, speaker=speaker)
         except Exception as e:
