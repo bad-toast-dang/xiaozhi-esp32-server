@@ -129,6 +129,8 @@ class TTSProvider(TTSProviderBase):
         self.read_timeout = float(config.get("read_timeout", self.tts_timeout))
 
         self._turn_lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._shared_client: Optional[httpx.Client] = None
         self._active_cancel_event: Optional[threading.Event] = None
         self._active_response: Optional[httpx.Response] = None
         self._active_turn_id: Optional[str] = None
@@ -170,6 +172,25 @@ class TTSProvider(TTSProviderBase):
             pool=self.connect_timeout,
         )
         return httpx.Client(timeout=timeout)
+
+    def _acquire_shared_client(self) -> tuple[httpx.Client, bool]:
+        """Return (client, owns_client) reusing a keep-alive HTTP client when no custom factory is set."""
+        if callable(self._http_client_factory):
+            return self._http_client_factory(), True
+        with self._client_lock:
+            if self._shared_client is None or self._shared_client.is_closed:
+                self._shared_client = self._build_client()
+            return self._shared_client, False
+
+    def _reset_shared_client(self) -> None:
+        with self._client_lock:
+            client = self._shared_client
+            self._shared_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def verify_remote_resources(self, client: Optional[httpx.Client] = None) -> dict:
         """Startup self-check: verify model_id exists in /v1/models and voice_id exists in /v1/voices/{voice_id}."""
@@ -375,43 +396,43 @@ class TTSProvider(TTSProviderBase):
             on_frame(encoded_bytes)
             frames_emitted += 1
 
+        client, owns_client = self._acquire_shared_client()
         try:
-            with self._build_client() as client:
-                with client.stream(
-                    "POST",
-                    url,
-                    params=params,
-                    headers=self._build_headers(),
-                    json=payload,
-                ) as resp:
-                    with self._turn_lock:
-                        if self._active_cancel_event is turn_cancel:
-                            self._active_response = resp
+            with client.stream(
+                "POST",
+                url,
+                params=params,
+                headers=self._build_headers(),
+                json=payload,
+            ) as resp:
+                with self._turn_lock:
+                    if self._active_cancel_event is turn_cancel:
+                        self._active_response = resp
 
+                if self._turn_cancelled(sentence_id, turn_cancel):
+                    return frames_emitted
+
+                if resp.status_code != 200:
+                    self._raise_for_status(resp)
+
+                for chunk in resp.iter_bytes(chunk_size=2880):
                     if self._turn_cancelled(sentence_id, turn_cancel):
                         return frames_emitted
-
-                    if resp.status_code != 200:
-                        self._raise_for_status(resp)
-
-                    for chunk in resp.iter_bytes(chunk_size=4096):
-                        if self._turn_cancelled(sentence_id, turn_cancel):
-                            return frames_emitted
-                        if not chunk:
-                            continue
-                        pcm = odd_byte + chunk
-                        if len(pcm) % 2 == 1:
-                            odd_byte = pcm[-1:]
-                            pcm = pcm[:-1]
-                        else:
-                            odd_byte = b""
-                        if not pcm:
-                            continue
-                        if src_rate != dst_rate:
-                            pcm = _resample_s16le(pcm, src_rate, dst_rate)
-                        encoder.encode_pcm_to_opus_stream(
-                            pcm, end_of_stream=False, callback=emit_frame
-                        )
+                    if not chunk:
+                        continue
+                    pcm = odd_byte + chunk
+                    if len(pcm) % 2 == 1:
+                        odd_byte = pcm[-1:]
+                        pcm = pcm[:-1]
+                    else:
+                        odd_byte = b""
+                    if not pcm:
+                        continue
+                    if src_rate != dst_rate:
+                        pcm = _resample_s16le(pcm, src_rate, dst_rate)
+                    encoder.encode_pcm_to_opus_stream(
+                        pcm, end_of_stream=False, callback=emit_frame
+                    )
 
             if self._turn_cancelled(sentence_id, turn_cancel):
                 return frames_emitted
@@ -430,20 +451,31 @@ class TTSProvider(TTSProviderBase):
         except ElevenLabsTTSError:
             raise
         except httpx.TimeoutException as exc:
+            if not owns_client:
+                self._reset_shared_client()
             raise ElevenLabsTTSError("timeout", None, "ElevenLabs TTS request timed out") from exc
         except httpx.HTTPError as exc:
+            if not owns_client:
+                self._reset_shared_client()
             if self._turn_cancelled(sentence_id, turn_cancel):
                 return frames_emitted
             raise ElevenLabsTTSError(
                 "network", None, f"ElevenLabs TTS network error: {type(exc).__name__}"
             ) from exc
         except Exception as exc:
+            if not owns_client:
+                self._reset_shared_client()
             if self._turn_cancelled(sentence_id, turn_cancel):
                 return frames_emitted
             raise ElevenLabsTTSError(
                 "network", None, f"ElevenLabs TTS unexpected error: {type(exc).__name__}"
             ) from exc
         finally:
+            if owns_client:
+                try:
+                    client.close()
+                except Exception:
+                    pass
             with self._turn_lock:
                 if self._active_cancel_event is turn_cancel:
                     self._active_cancel_event = None
@@ -567,4 +599,5 @@ class TTSProvider(TTSProviderBase):
 
     async def close(self):
         self.cancel_active_turn()
+        self._reset_shared_client()
         await super().close()

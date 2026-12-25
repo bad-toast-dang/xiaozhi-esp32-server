@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import socket
 
 import websockets
 from config.logger import setup_logging
@@ -84,6 +85,12 @@ class WebSocketServer:
             await asyncio.Future()
 
     async def _handle_connection(self, websocket: websockets.ServerConnection):
+        try:
+            sock = websocket.transport.get_extra_info("socket") if getattr(websocket, "transport", None) else None
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception as exc:
+            self.logger.bind(tag=TAG).debug(f"Failed to enable TCP_NODELAY: {exc}")
         headers = dict(websocket.request.headers)
         if headers.get("device-id", None) is None:
             # 尝试从 URL 的查询参数中获取 device-id

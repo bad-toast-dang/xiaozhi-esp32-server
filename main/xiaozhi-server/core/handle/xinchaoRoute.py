@@ -449,50 +449,102 @@ async def _run_turn(
             await send_tts_message(conn, "stop", sentence_id=turn_id)
             return
 
+        cfg = get_xinchao_config(getattr(conn, "config", None))
         emotion = _EMOTION_BY_KIND.get(kind, "happy")
         loop = asyncio.get_running_loop()
         first_started = False
+        buffer_full_sentence = bool(cfg.get("tts_buffer_full_sentence", True))
+        prebuf_target = max(1, int(cfg.get("tts_prebuffer_frames", 10) or 10))
+        prebuf_frames: list[bytes] = []
 
-        def on_first_frame() -> None:
+        def _split_tts_sentences(text: str, max_single_chars: int = 60, min_chunk_chars: int = 12) -> list[str]:
+            stripped = str(text or "").strip()
+            if not stripped:
+                return []
+            if len(stripped) <= max_single_chars:
+                return [stripped]
+            parts = re.split(r"(?<=[。！？；\n])", stripped)
+            merged: list[str] = []
+            buf = ""
+            for part in parts:
+                p = part.strip()
+                if not p:
+                    continue
+                buf = f"{buf}{p}" if buf else p
+                if len(buf) >= min_chunk_chars:
+                    merged.append(buf)
+                    buf = ""
+            if buf:
+                if merged:
+                    merged[-1] += buf
+                else:
+                    merged.append(buf)
+            return merged or [stripped]
+
+        def start_and_flush_frames(frames: list[bytes]) -> None:
             nonlocal first_started
-            if first_started or cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
+            if cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
                 return
-            first_started = True
+            if not first_started:
+                first_started = True
 
-            async def _begin_speaking() -> None:
-                if conn.client_abort or conn.sentence_id != turn_id:
-                    return
-                await _send_llm_state(conn, emotion=emotion, kind=kind)
-                conn.client_is_speaking = True
-                await send_tts_message(conn, "start", sentence_id=turn_id)
+                async def _begin_speaking() -> None:
+                    if conn.client_abort or conn.sentence_id != turn_id:
+                        return
+                    await _send_llm_state(conn, emotion=emotion, kind=kind)
+                    conn.client_is_speaking = True
+                    await send_tts_message(conn, "start", sentence_id=turn_id)
+                    # Let ESP32 main task apply the scheduled state transition before burst prebuffer frames arrive.
+                    await asyncio.sleep(0.06)
 
-            asyncio.run_coroutine_threadsafe(_begin_speaking(), loop).result(timeout=5.0)
-            tts.tts_audio_queue.put((SentenceType.FIRST, [], reply_text, turn_id))
+                asyncio.run_coroutine_threadsafe(_begin_speaking(), loop).result(timeout=5.0)
+                tts.tts_audio_queue.put((SentenceType.FIRST, [], reply_text, turn_id))
+            for buffered in frames:
+                if cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
+                    break
+                tts.tts_audio_queue.put((SentenceType.MIDDLE, buffered, None, turn_id))
+
+        def start_and_flush_prebuf() -> None:
+            if not prebuf_frames:
+                return
+            chunk = list(prebuf_frames)
+            prebuf_frames.clear()
+            start_and_flush_frames(chunk)
 
         def on_frame(encoded_bytes: bytes) -> None:
             if cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
                 return
+            if buffer_full_sentence or not first_started:
+                prebuf_frames.append(encoded_bytes)
+                if not buffer_full_sentence and len(prebuf_frames) >= prebuf_target:
+                    start_and_flush_prebuf()
+                return
             tts.tts_audio_queue.put((SentenceType.MIDDLE, encoded_bytes, None, turn_id))
 
         try:
-            if hasattr(tts, "stream_pcm_to_frames"):
-                await asyncio.to_thread(
-                    tts.stream_pcm_to_frames,
-                    reply_text,
-                    on_frame,
-                    turn_id,
-                    on_first_frame,
-                    cancel_event,
-                    getattr(conn, "sample_rate", 24000),
-                    getattr(conn, "audio_format", "opus") != "pcm",
-                )
-            else:
-                frames = await asyncio.to_thread(tts.to_tts, reply_text)
-                if not frames:
-                    raise ElevenLabsTTSError("empty_audio", None, "Fallback TTS returned empty audio")
-                on_first_frame()
-                for pkt in frames:
-                    on_frame(pkt)
+            segments = _split_tts_sentences(reply_text) if buffer_full_sentence else [reply_text]
+            for seg in segments:
+                if cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
+                    return
+                if hasattr(tts, "stream_pcm_to_frames"):
+                    await asyncio.to_thread(
+                        tts.stream_pcm_to_frames,
+                        seg,
+                        on_frame,
+                        turn_id,
+                        None,
+                        cancel_event,
+                        getattr(conn, "sample_rate", 24000),
+                        getattr(conn, "audio_format", "opus") != "pcm",
+                    )
+                else:
+                    frames = await asyncio.to_thread(tts.to_tts, seg)
+                    if not frames and not first_started and not prebuf_frames:
+                        raise ElevenLabsTTSError("empty_audio", None, "Fallback TTS returned empty audio")
+                    for pkt in frames:
+                        on_frame(pkt)
+                if prebuf_frames:
+                    await asyncio.to_thread(start_and_flush_prebuf)
         except ElevenLabsTTSError as err:
             conn.logger.bind(tag=TAG).error(
                 f"Xinchao TTS failed category={err.category} status={err.status_code} turn_id={turn_id[:8]}"

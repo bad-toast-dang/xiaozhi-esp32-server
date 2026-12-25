@@ -32,7 +32,7 @@ class OpusEncoderUtils:
 
         # 比特率和复杂度设置
         self.bitrate = 24000  # bps
-        self.complexity = 10  # 最高质量
+        self.complexity = 5  # 平衡语音质量与 ESP32 实时解码负载
 
         # 缓冲区初始化为空
         self.buffer = np.array([], dtype=np.int16)

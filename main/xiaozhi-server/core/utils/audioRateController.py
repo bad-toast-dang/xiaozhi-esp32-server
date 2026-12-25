@@ -1,7 +1,17 @@
+import os
 import time
 import asyncio
 from collections import deque
 from config.logger import setup_logging
+
+if os.name == "nt":
+    try:
+        import ctypes
+
+        # Reduce Windows sleep tick granularity from ~15.6 ms to 1 ms for steady 60 ms audio pacing.
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
 
 TAG = __name__
 logger = setup_logging()
