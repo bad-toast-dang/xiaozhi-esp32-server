@@ -132,6 +132,9 @@ async def handle_mcp_message(
     elif "method" in payload:
         method = payload["method"]
         logger.bind(tag=TAG).info(f"收到MCP客户端请求: {method}")
+        if method == "notifications/touch":
+            from core.handle.xinchaoRoute import handle_xinchao_touch
+            await handle_xinchao_touch(conn, payload.get("params") or {})
 
     elif "error" in payload:
         error_data = payload["error"]

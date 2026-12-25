@@ -192,6 +192,7 @@ class XinchaoSessionState:
     active_http_client: Optional[httpx.AsyncClient] = None
     pending_emotion: Optional[str] = None
     pending_actions: Optional[list] = None
+    last_touch_voice_monotonic: float = 0.0
 
 
 def get_xinchao_config(config: Optional[dict]) -> dict:
@@ -733,6 +734,43 @@ async def _run_turn(
             state.cancel_event = None
         if state.active_task is asyncio.current_task():
             state.active_task = None
+
+
+async def handle_xinchao_touch(conn: "ConnectionHandler", params: dict) -> bool:
+    """Rate-limited handler for MCP notifications/touch events routed into Xinchao."""
+    if not is_xinchao_enabled(getattr(conn, "config", None)):
+        return False
+    cfg = get_xinchao_config(getattr(conn, "config", None))
+    if not bool(cfg.get("touch_voice_enabled", True)):
+        return False
+    state = _get_state(conn)
+    if getattr(conn, "client_is_speaking", False) or state.active_turn_id is not None:
+        return False
+    cooldown_s = max(2.0, float(cfg.get("touch_voice_cooldown_seconds", 15.0) or 15.0))
+    now_m = time.monotonic()
+    if state.last_touch_voice_monotonic > 0.0 and (now_m - state.last_touch_voice_monotonic) < cooldown_s:
+        conn.logger.bind(tag=TAG).debug("Xinchao touch voice skipped due to cooldown")
+        return False
+
+    zone = str(params.get("zone") or "").strip().lower()
+    gesture = str(params.get("gesture") or "").strip().lower()
+    text_by_gesture = {
+        "head_stroke": "[互动事件] 用户刚刚轻轻抚摸了你的头顶。",
+        "head_tap": "[互动事件] 用户刚刚轻轻拍了拍你的头顶。",
+        "face_stroke": "[互动事件] 用户刚刚轻轻摸了摸你的脸。",
+        "face_long_press": "[互动事件] 用户刚刚长按了你的脸屏幕。",
+        "face_tap": "[互动事件] 用户刚刚轻戳了你的脸屏幕。",
+    }
+    event_text = text_by_gesture.get(gesture)
+    if not event_text:
+        event_text = (
+            "[互动事件] 用户刚刚摸了摸你的头顶。"
+            if zone == "head"
+            else "[互动事件] 用户刚刚轻轻摸了摸你的脸。"
+        )
+    state.last_touch_voice_monotonic = now_m
+    conn.logger.bind(tag=TAG).info(f"Xinchao touch event zone={zone} gesture={gesture}")
+    return await route_xinchao_utterance(conn, event_text)
 
 
 async def route_xinchao_utterance(
