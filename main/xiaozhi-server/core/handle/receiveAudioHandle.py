@@ -17,6 +17,17 @@ TAG = __name__
 
 
 async def handleAudioMessage(conn: "ConnectionHandler", pcm_frame):
+    # Half-duplex anti-echo guard when device has no hardware AEC:
+    # ignore uplink audio while speaking and briefly after playback ends.
+    # TODO: add optional voiceprint verification to also filter bystander speech.
+    if not getattr(conn, "client_aec", False):
+        if getattr(conn, "client_is_speaking", False):
+            await no_voice_close_connect(conn, False)
+            return
+        last_end = getattr(conn, "_last_speaking_end_ts", 0.0)
+        if last_end and (time.monotonic() - last_end) < 0.6:
+            await no_voice_close_connect(conn, False)
+            return
     # 当前片段是否有人说话
     have_voice = conn.vad.is_vad(conn, pcm_frame)
     # 如果设备刚刚被唤醒，短暂忽略VAD检测

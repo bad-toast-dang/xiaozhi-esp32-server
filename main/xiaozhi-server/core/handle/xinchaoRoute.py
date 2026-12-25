@@ -14,10 +14,11 @@ import httpx
 
 from config.logger import setup_logging
 from core.handle.sendAudioHandle import sendAudioMessage, send_tts_message
+from core.providers.tools.device_mcp.mcp_handler import call_mcp_tool
 from core.providers.tts.dto.dto import SentenceType
 from core.providers.tts.eleven_v4 import ElevenLabsTTSError
 from core.utils import opus_encoder_utils, pcm_encoder_utils
-from core.utils.util import audio_to_conn_data, remove_punctuation_and_length
+from core.utils.util import audio_to_conn_data, remove_punctuation_and_length, sanitize_tool_name
 
 if TYPE_CHECKING:
     from core.connection import ConnectionHandler
@@ -47,6 +48,135 @@ _EMOTION_BY_KIND = {
     "unavailable": "sad",
 }
 
+_VALID_DEVICE_EMOTIONS = frozenset({
+    "neutral", "happy", "laughing", "funny", "sad", "angry", "crying", "loving",
+    "embarrassed", "surprised", "shocked", "thinking", "winking", "cool",
+    "relaxed", "delicious", "kissy", "confident", "sleepy", "silly", "confused",
+})
+
+_POSE_SEQUENCES = {
+    "center": [(0, 15, 480)],
+    "nod": [(0, 5, 360), (0, 50, 420), (0, 15, 380)],
+    "shake": [(-45, 18, 360), (45, 18, 420), (-25, 18, 340), (0, 15, 340)],
+    "look_left": [(-55, 18, 520)],
+    "look_right": [(55, 18, 520)],
+    "look_up": [(0, 55, 500)],
+    "look_down": [(0, 5, 450)],
+    "tilt_left": [(-35, 28, 480)],
+    "tilt_right": [(35, 28, 480)],
+}
+
+
+def _clamp_int(value: Any, lo: int, hi: int, default: int) -> int:
+    try:
+        num = int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _resolve_mcp_tool(mcp_client: Any, original_name: str) -> Optional[str]:
+    if mcp_client.has_tool(original_name):
+        return original_name
+    sanitized = sanitize_tool_name(original_name)
+    if mcp_client.has_tool(sanitized):
+        return sanitized
+    for key, mapped in (getattr(mcp_client, "name_mapping", None) or {}).items():
+        if mapped == original_name and mcp_client.has_tool(key):
+            return key
+    return None
+
+
+async def _dispatch_device_actions(
+    conn: "ConnectionHandler",
+    *,
+    turn_id: str,
+    cancel_event: threading.Event,
+    actions: list[dict[str, Any]],
+) -> None:
+    if not actions:
+        return
+    mcp_client = getattr(conn, "mcp_client", None)
+    if mcp_client is None:
+        return
+    try:
+        if not await mcp_client.is_ready():
+            return
+    except Exception:
+        return
+
+    neck_tool = _resolve_mcp_tool(mcp_client, "self.neck.set_angles")
+    torque_tool = _resolve_mcp_tool(mcp_client, "self.neck.set_torque")
+    volume_tool = _resolve_mcp_tool(mcp_client, "self.audio_speaker.set_volume")
+    brightness_tool = _resolve_mcp_tool(mcp_client, "self.screen.set_brightness")
+
+    for action in actions[:6]:
+        if cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
+            return
+        if not isinstance(action, dict):
+            continue
+        act_type = str(action.get("type") or "").strip().lower()
+        try:
+            if act_type == "pose":
+                pose_name = str(action.get("pose") or "").strip().lower()
+                steps = _POSE_SEQUENCES.get(pose_name)
+                if not steps or not neck_tool:
+                    continue
+                for yaw, pitch, duration_ms in steps:
+                    if cancel_event.is_set() or conn.client_abort or conn.sentence_id != turn_id:
+                        return
+                    await call_mcp_tool(
+                        conn,
+                        mcp_client,
+                        neck_tool,
+                        {"yaw": yaw, "pitch": pitch, "duration_ms": duration_ms},
+                        timeout=5,
+                    )
+                    if len(steps) > 1:
+                        await asyncio.sleep(max(0.14, duration_ms / 1000.0))
+            elif act_type == "neck" and neck_tool:
+                yaw = _clamp_int(action.get("yaw"), -90, 90, 0)
+                pitch = _clamp_int(action.get("pitch"), 5, 85, 12)
+                duration_ms = _clamp_int(action.get("duration_ms"), 120, 5000, 450)
+                await call_mcp_tool(
+                    conn,
+                    mcp_client,
+                    neck_tool,
+                    {"yaw": yaw, "pitch": pitch, "duration_ms": duration_ms},
+                    timeout=5,
+                )
+            elif act_type == "torque" and torque_tool:
+                on = bool(action.get("on"))
+                await call_mcp_tool(
+                    conn,
+                    mcp_client,
+                    torque_tool,
+                    {"on": on},
+                    timeout=5,
+                )
+            elif act_type == "volume" and volume_tool:
+                volume = _clamp_int(action.get("volume"), 0, 100, 70)
+                await call_mcp_tool(
+                    conn,
+                    mcp_client,
+                    volume_tool,
+                    {"volume": volume},
+                    timeout=5,
+                )
+            elif act_type == "brightness" and brightness_tool:
+                brightness = _clamp_int(action.get("brightness"), 0, 100, 80)
+                await call_mcp_tool(
+                    conn,
+                    mcp_client,
+                    brightness_tool,
+                    {"brightness": brightness},
+                    timeout=5,
+                )
+        except Exception as exc:
+            conn.logger.bind(tag=TAG).warning(
+                f"Xinchao MCP action failed type={act_type} err={type(exc).__name__} turn_id={turn_id[:8]}"
+            )
+
 _VALID_KINDS = frozenset(_EMOTION_BY_KIND.keys()) | {"thinking"}
 
 
@@ -60,6 +190,8 @@ class XinchaoSessionState:
     active_task: Optional[asyncio.Task] = None
     cancel_event: Optional[threading.Event] = None
     active_http_client: Optional[httpx.AsyncClient] = None
+    pending_emotion: Optional[str] = None
+    pending_actions: Optional[list] = None
 
 
 def get_xinchao_config(config: Optional[dict]) -> dict:
@@ -388,6 +520,14 @@ async def _call_bridge(
         if kind not in _VALID_KINDS or kind == "thinking":
             kind = "chat"
         reply_text = str(data.get("text") or "").strip() or unavailable_text
+        raw_emotion = str(data.get("emotion") or "").strip().lower()
+        state.pending_emotion = raw_emotion if raw_emotion in _VALID_DEVICE_EMOTIONS else None
+        raw_actions = data.get("actions")
+        state.pending_actions = raw_actions[:6] if isinstance(raw_actions, list) else []
+        if state.pending_emotion or state.pending_actions:
+            conn.logger.bind(tag=TAG).info(
+                f"Xinchao actions turn_id={turn_id[:8]} emotion={state.pending_emotion} count={len(state.pending_actions)}"
+            )
         return kind, reply_text, None
     except asyncio.CancelledError:
         raise
@@ -450,7 +590,11 @@ async def _run_turn(
             return
 
         cfg = get_xinchao_config(getattr(conn, "config", None))
-        emotion = _EMOTION_BY_KIND.get(kind, "happy")
+        bridge_emotion = getattr(state, "pending_emotion", None)
+        bridge_actions = list(getattr(state, "pending_actions", None) or [])
+        state.pending_emotion = None
+        state.pending_actions = []
+        emotion = bridge_emotion or _EMOTION_BY_KIND.get(kind, "happy")
         loop = asyncio.get_running_loop()
         first_started = False
         buffer_full_sentence = bool(cfg.get("tts_buffer_full_sentence", True))
@@ -492,6 +636,15 @@ async def _run_turn(
                     if conn.client_abort or conn.sentence_id != turn_id:
                         return
                     await _send_llm_state(conn, emotion=emotion, kind=kind)
+                    if bridge_actions:
+                        asyncio.create_task(
+                            _dispatch_device_actions(
+                                conn,
+                                turn_id=turn_id,
+                                cancel_event=cancel_event,
+                                actions=bridge_actions,
+                            )
+                        )
                     conn.client_is_speaking = True
                     await send_tts_message(conn, "start", sentence_id=turn_id)
                     # Let ESP32 main task apply the scheduled state transition before burst prebuffer frames arrive.
